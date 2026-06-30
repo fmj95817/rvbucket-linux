@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0
+/dts-v1/;
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	compatible = "rvbucket,rvbucket";
+	model = "RVBucket";
+
+	chosen {
+		bootargs = "root=/dev/ram rw console=ttyRVB0 earlycon=sbi loglevel=8";
+		stdout-path = "serial0:115200n8";
+		linux,initrd-start = <0x45000000>;
+		linux,initrd-end = <0x4513cadb>;
+	};
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <10000>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			reg = <0>;
+			compatible = "riscv";
+			riscv,isa = "rv32ima_zicsr_zifencei";
+			riscv,isa-base = "rv32i";
+			riscv,isa-extensions = "i", "m", "a", "zicsr", "zifencei";
+			mmu-type = "riscv,sv32";
+
+			cpu0_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+			};
+		};
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x40000000 0x08000000>;
+	};
+
+	soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "simple-bus";
+		ranges;
+		interrupt-parent = <&plic>;
+
+		uart0: serial@30000000 {
+			compatible = "rvbucket,uart";
+			reg = <0x30000000 0x10>;
+			interrupts = <1>;
+			current-speed = <115200>;
+		};
+
+		plic: interrupt-controller@31100000 {
+			compatible = "sifive,plic-1.0.0";
+			reg = <0x31100000 0x400000>;
+			#interrupt-cells = <1>;
+			interrupt-controller;
+			riscv,ndev = <32>;
+			interrupts-extended = <&cpu0_intc 9>;
+		};
+	};
+};

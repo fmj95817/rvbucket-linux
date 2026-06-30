@@ -97,6 +97,20 @@ config SERIAL_EARLYCON_RISCV_SBI
 	  with "earlycon=sbi" on the kernel command line. The console is
 	  enabled when early_param is processed.
 
+config SERIAL_RVBUCKET
+	tristate "RVBucket UART support"
+	depends on OF
+	select SERIAL_CORE
+	help
+	  Support for the simple memory-mapped UART in the RVBucket model.
+
+config SERIAL_RVBUCKET_CONSOLE
+	bool "Console on RVBucket UART"
+	depends on SERIAL_RVBUCKET=y
+	select SERIAL_CORE_CONSOLE
+	help
+	  Enable using the RVBucket UART as a Linux console.
+
 config SERIAL_SB1250_DUART
 	tristate "BCM1xxx on-chip DUART serial support"
 	depends on SIBYTE_SB1xxx_SOC=y

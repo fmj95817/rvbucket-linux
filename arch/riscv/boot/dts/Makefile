@@ -3,6 +3,7 @@ subdir-y += allwinner
 subdir-y += canaan
 subdir-y += microchip
 subdir-y += renesas
+subdir-y += rvbucket
 subdir-y += sifive
 subdir-y += sophgo
 subdir-y += spacemit
