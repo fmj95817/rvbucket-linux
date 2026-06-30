@@ -1949,3 +1949,10 @@ config GPIO_VIRTUSER
 endmenu
 
 endif
+config GPIO_RVBUCKET
+	tristate "RVBucket GPIO support"
+	depends on OF
+	select GPIOLIB_IRQCHIP
+	help
+	  GPIO driver for the RVBucket SoC platform.  Supports 24 pins
+	  with output, input, and input+interrupt modes.

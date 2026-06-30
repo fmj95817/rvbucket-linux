@@ -59,6 +59,16 @@
 			current-speed = <115200>;
 		};
 
+		gpio0: gpio@30001000 {
+			compatible = "rvbucket,gpio";
+			reg = <0x30001000 0x10>;
+			interrupts = <2>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
 		plic: interrupt-controller@31100000 {
 			compatible = "sifive,plic-1.0.0";
 			reg = <0x31100000 0x400000>;
