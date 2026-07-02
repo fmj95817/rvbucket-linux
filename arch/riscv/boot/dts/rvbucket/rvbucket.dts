@@ -11,7 +11,7 @@
 		bootargs = "root=/dev/ram rw console=ttyRVB0 earlycon=sbi loglevel=8";
 		stdout-path = "serial0:115200n8";
 		linux,initrd-start = <0x45000000>;
-		linux,initrd-end = <0x4513cadb>;
+		linux,initrd-end = <0x45449000>;
 	};
 
 	aliases {
@@ -42,7 +42,7 @@
 
 	memory@40000000 {
 		device_type = "memory";
-		reg = <0x40000000 0x08000000>;
+		reg = <0x40000000 0x10000000>;
 	};
 
 	soc {
