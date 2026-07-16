@@ -27,9 +27,10 @@
 			device_type = "cpu";
 			reg = <0>;
 			compatible = "riscv";
-			riscv,isa = "rv32ima_zicsr_zifencei";
+			riscv,isa = "rv32ima_zicsr_zifencei_zicbom";
 			riscv,isa-base = "rv32i";
-			riscv,isa-extensions = "i", "m", "a", "zicsr", "zifencei";
+			riscv,isa-extensions = "i", "m", "a", "zicsr", "zifencei", "zicbom";
+			riscv,cbom-block-size = <64>;
 			mmu-type = "riscv,sv32";
 
 			cpu0_intc: interrupt-controller {
