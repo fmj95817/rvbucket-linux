@@ -1112,3 +1112,10 @@ config MMC_LITEX
 	  module will be called litex_mmc.
 
 	  If unsure, say N.
+
+config MMC_RVBUCKET_SDSPI
+	tristate "RVBucket SD-over-SPI host controller"
+	depends on OF && HAS_DMA
+	help
+	  Enables the RVBucket protocol-level SD-over-SPI host controller.
+	  The controller uses a dedicated non-coherent AXI DMA master.

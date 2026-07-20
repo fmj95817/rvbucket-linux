@@ -11,7 +11,7 @@
 		bootargs = "root=/dev/ram rw console=ttyRVB0 earlycon=sbi loglevel=8";
 		stdout-path = "serial0:115200n8";
 		linux,initrd-start = <0x45000000>;
-		linux,initrd-end = <0x45449000>;
+		linux,initrd-end = <0x45994400>;
 	};
 
 	aliases {
@@ -68,6 +68,16 @@
 			#gpio-cells = <2>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
+		};
+
+		sdspi0: mmc@30100000 {
+			compatible = "rvbucket,sdspi";
+			reg = <0x30100000 0x1000>;
+			interrupts = <4>;
+			bus-width = <1>;
+			dma-noncoherent;
+			no-mmc;
+			no-sdio;
 		};
 
 		plic: interrupt-controller@31100000 {
