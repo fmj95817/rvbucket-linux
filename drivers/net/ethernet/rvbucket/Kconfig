@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0
+config NET_VENDOR_RVBUCKET
+	bool "RVBucket devices"
+	default y
+	help
+	  Support for Ethernet controllers integrated in RVBucket systems.
+
+if NET_VENDOR_RVBUCKET
+
+config RVBUCKET_ETH
+	tristate "RVBucket descriptor DMA Ethernet controller"
+	depends on OF
+	select CRC32
+	help
+	  Driver for the RVBucket frame-level Ethernet controller.
+
+endif
