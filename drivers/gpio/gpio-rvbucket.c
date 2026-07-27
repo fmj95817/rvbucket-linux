@@ -14,16 +14,9 @@
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include "soc/rvbucket/regs/gpio.h"
 
 #define RVBUCKET_GPIO_PINS		24
-
-#define RVBUCKET_GPIO_REG_OUT		0x00
-#define RVBUCKET_GPIO_REG_MODE_LO	0x04
-#define RVBUCKET_GPIO_REG_MODE_HI	0x08
-
-#define RVBUCKET_GPIO_MODE_OUT		0
-#define RVBUCKET_GPIO_MODE_IN		1
-#define RVBUCKET_GPIO_MODE_IN_IRQ	2
 
 struct rvbucket_gpio {
 	struct gpio_chip gc;
@@ -53,7 +46,8 @@ static u32 rvbucket_gpio_pin_mode(struct rvbucket_gpio *gpio, u32 pin)
 	return (reg >> shift) & 0x3;
 }
 
-static void rvbucket_gpio_set_mode(struct rvbucket_gpio *gpio, u32 pin, u32 mode)
+static void rvbucket_gpio_set_mode(struct rvbucket_gpio *gpio, u32 pin,
+				   rvb_gpio_mode_t mode)
 {
 	u32 *regp = pin < 16 ? &gpio->mode_lo : &gpio->mode_hi;
 	u32 shift = (pin & 0xf) * 2;
@@ -62,9 +56,11 @@ static void rvbucket_gpio_set_mode(struct rvbucket_gpio *gpio, u32 pin, u32 mode
 	*regp |= (mode & 0x3u) << shift;
 
 	if (pin < 16)
-		rvbucket_gpio_write(gpio, RVBUCKET_GPIO_REG_MODE_LO, gpio->mode_lo);
+		rvbucket_gpio_write(gpio, RVB_GPIO_MODE_LO_REG_OFFSET,
+				    gpio->mode_lo);
 	else
-		rvbucket_gpio_write(gpio, RVBUCKET_GPIO_REG_MODE_HI, gpio->mode_hi);
+		rvbucket_gpio_write(gpio, RVB_GPIO_MODE_HI_REG_OFFSET,
+				    gpio->mode_hi);
 }
 
 static int rvbucket_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
@@ -72,8 +68,8 @@ static int rvbucket_gpio_get_direction(struct gpio_chip *gc, unsigned int offset
 	struct rvbucket_gpio *gpio = gpiochip_get_data(gc);
 	u32 mode = rvbucket_gpio_pin_mode(gpio, offset);
 
-	return mode == RVBUCKET_GPIO_MODE_OUT ? GPIO_LINE_DIRECTION_OUT :
-						 GPIO_LINE_DIRECTION_IN;
+	return mode == RVB_GPIO_MODE_OUTPUT ?
+		GPIO_LINE_DIRECTION_OUT : GPIO_LINE_DIRECTION_IN;
 }
 
 static int rvbucket_gpio_direction_input(struct gpio_chip *gc, unsigned int offset)
@@ -82,7 +78,8 @@ static int rvbucket_gpio_direction_input(struct gpio_chip *gc, unsigned int offs
 	unsigned long flags;
 
 	spin_lock_irqsave(&gpio->lock, flags);
-	rvbucket_gpio_set_mode(gpio, offset, RVBUCKET_GPIO_MODE_IN);
+	rvbucket_gpio_set_mode(gpio, offset,
+			       RVB_GPIO_MODE_INPUT);
 	spin_unlock_irqrestore(&gpio->lock, flags);
 
 	return 0;
@@ -95,7 +92,8 @@ static int rvbucket_gpio_direction_output(struct gpio_chip *gc, unsigned int off
 	unsigned long flags;
 
 	spin_lock_irqsave(&gpio->lock, flags);
-	rvbucket_gpio_set_mode(gpio, offset, RVBUCKET_GPIO_MODE_OUT);
+	rvbucket_gpio_set_mode(gpio, offset,
+			       RVB_GPIO_MODE_OUTPUT);
 
 	gc->set(gc, offset, value);
 	spin_unlock_irqrestore(&gpio->lock, flags);
@@ -108,7 +106,7 @@ static int rvbucket_gpio_get(struct gpio_chip *gc, unsigned int offset)
 	struct rvbucket_gpio *gpio = gpiochip_get_data(gc);
 	u32 val;
 
-	val = rvbucket_gpio_read(gpio, RVBUCKET_GPIO_REG_OUT);
+	val = rvbucket_gpio_read(gpio, RVB_GPIO_OUT_REG_OFFSET);
 
 	return !!(val & BIT(offset));
 }
@@ -120,12 +118,13 @@ static void rvbucket_gpio_set(struct gpio_chip *gc, unsigned int offset, int val
 	u32 val;
 
 	spin_lock_irqsave(&gpio->lock, flags);
-	val = rvbucket_gpio_read(gpio, RVBUCKET_GPIO_REG_OUT);
+	val = rvbucket_gpio_read(gpio, RVB_GPIO_OUT_REG_OFFSET);
 	if (value)
 		val |= BIT(offset);
 	else
 		val &= ~BIT(offset);
-	rvbucket_gpio_write(gpio, RVBUCKET_GPIO_REG_OUT, val);
+	rvbucket_gpio_write(gpio, RVB_GPIO_OUT_REG_OFFSET,
+			    val & RVB_GPIO_OUT_REG_VALUE_MASK);
 	spin_unlock_irqrestore(&gpio->lock, flags);
 }
 
@@ -172,8 +171,10 @@ static int rvbucket_gpio_probe(struct platform_device *pdev)
 	spin_lock_init(&gpio->lock);
 
 	/* read current mode registers from hardware */
-	gpio->mode_lo = rvbucket_gpio_read(gpio, RVBUCKET_GPIO_REG_MODE_LO);
-	gpio->mode_hi = rvbucket_gpio_read(gpio, RVBUCKET_GPIO_REG_MODE_HI);
+	gpio->mode_lo = rvbucket_gpio_read(gpio,
+					  RVB_GPIO_MODE_LO_REG_OFFSET);
+	gpio->mode_hi = rvbucket_gpio_read(gpio,
+					  RVB_GPIO_MODE_HI_REG_OFFSET);
 
 	gpio->gc.label		= "rvbucket-gpio";
 	gpio->gc.parent		= dev;

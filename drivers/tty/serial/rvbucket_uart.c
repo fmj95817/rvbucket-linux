@@ -11,14 +11,10 @@
 #include <linux/platform_device.h>
 #include <linux/serial_core.h>
 #include <linux/tty_flip.h>
+#include "soc/rvbucket/regs/uart.h"
 
 #define RVBUCKET_UART_NAME		"ttyRVB"
 #define RVBUCKET_UART_NR_PORTS		1
-
-#define RVBUCKET_UART_REG_TX		0x04
-#define RVBUCKET_UART_REG_RX		0x08
-#define RVBUCKET_UART_REG_STS		0x0c
-#define RVBUCKET_UART_STS_RX_VALID	BIT(0)
 
 struct rvbucket_uart {
 	struct uart_port port;
@@ -39,18 +35,20 @@ static inline void rvbucket_uart_write(struct uart_port *port, u32 reg, u32 val)
 
 static void rvbucket_uart_putc(struct uart_port *port, unsigned char ch)
 {
-	rvbucket_uart_write(port, RVBUCKET_UART_REG_TX, ch);
+	rvbucket_uart_write(port, RVB_UART_TX_REG_OFFSET,
+			    ch & RVB_UART_TX_REG_DATA_MASK);
 }
 
 static void rvbucket_uart_rx(struct uart_port *port)
 {
 	struct tty_port *tport = &port->state->port;
 
-	while (rvbucket_uart_read(port, RVBUCKET_UART_REG_STS) &
-	       RVBUCKET_UART_STS_RX_VALID) {
+	while (rvbucket_uart_read(port, RVB_UART_STATUS_REG_OFFSET) &
+	       RVB_UART_STATUS_REG_RX_VALID_MASK) {
 		unsigned char ch;
 
-		ch = rvbucket_uart_read(port, RVBUCKET_UART_REG_RX) & 0xff;
+		ch = rvbucket_uart_read(port, RVB_UART_RX_REG_OFFSET) &
+		     RVB_UART_RX_REG_DATA_MASK;
 		port->icount.rx++;
 
 		if (!uart_handle_sysrq_char(port, ch))
@@ -90,12 +88,12 @@ static irqreturn_t rvbucket_uart_irq(int irq, void *data)
 	u32 status;
 
 	uart_port_lock_irqsave(port, &flags);
-	status = rvbucket_uart_read(port, RVBUCKET_UART_REG_STS);
-	if (status & RVBUCKET_UART_STS_RX_VALID)
+	status = rvbucket_uart_read(port, RVB_UART_STATUS_REG_OFFSET);
+	if (status & RVB_UART_STATUS_REG_RX_VALID_MASK)
 		rvbucket_uart_rx(port);
 	uart_port_unlock_irqrestore(port, flags);
 
-	return IRQ_RETVAL(status & RVBUCKET_UART_STS_RX_VALID);
+	return IRQ_RETVAL(status & RVB_UART_STATUS_REG_RX_VALID_MASK);
 }
 
 static unsigned int rvbucket_uart_tx_empty(struct uart_port *port)

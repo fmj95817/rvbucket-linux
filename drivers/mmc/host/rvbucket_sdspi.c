@@ -12,55 +12,11 @@
 
 #include <linux/mmc/host.h>
 #include <linux/mmc/sd.h>
+#include "soc/rvbucket/regs/sdspi.h"
 
-#define RVB_SDSPI_REG_VERSION		0x00
-#define RVB_SDSPI_REG_CTRL		0x08
-#define RVB_SDSPI_REG_CLOCK		0x0c
-#define RVB_SDSPI_REG_STATUS		0x10
-#define RVB_SDSPI_REG_CMD_ARG		0x14
-#define RVB_SDSPI_REG_CMD_CTRL		0x18
-#define RVB_SDSPI_REG_CMD_STATUS	0x1c
-#define RVB_SDSPI_REG_RESP0		0x20
-#define RVB_SDSPI_REG_RESP1		0x24
-#define RVB_SDSPI_REG_DMA_ADDR		0x28
-#define RVB_SDSPI_REG_BLOCK_SIZE	0x2c
-#define RVB_SDSPI_REG_BLOCK_COUNT	0x30
-#define RVB_SDSPI_REG_DATA_STATUS	0x34
-#define RVB_SDSPI_REG_IRQ_STATUS	0x38
-#define RVB_SDSPI_REG_IRQ_ENABLE	0x3c
-
-#define RVB_SDSPI_VERSION		0x00010000
-#define RVB_SDSPI_CTRL_ENABLE		BIT(0)
-#define RVB_SDSPI_STATUS_CARD_PRESENT	BIT(0)
-#define RVB_SDSPI_STATUS_CARD_RO	BIT(1)
-
-#define RVB_SDSPI_CMD_RSP_SHIFT		8
-#define RVB_SDSPI_CMD_DATA		BIT(12)
-#define RVB_SDSPI_CMD_WRITE		BIT(13)
-#define RVB_SDSPI_CMD_START		BIT(31)
-
-#define RVB_SDSPI_CMD_ERROR		BIT(1)
-#define RVB_SDSPI_CMD_TIMEOUT		BIT(2)
-#define RVB_SDSPI_CMD_ILLEGAL		BIT(3)
-#define RVB_SDSPI_DATA_ERROR		BIT(1)
-
-#define RVB_SDSPI_IRQ_CMD_DONE		BIT(0)
-#define RVB_SDSPI_IRQ_DATA_DONE		BIT(1)
-#define RVB_SDSPI_IRQ_ERROR		BIT(2)
-#define RVB_SDSPI_IRQ_MASK		GENMASK(3, 0)
-
-#define RVB_SDSPI_MAX_BLOCKS		128
-#define RVB_SDSPI_MAX_REQ_SIZE		(RVB_SDSPI_MAX_BLOCKS * 512)
+#define RVB_SDSPI_MAX_REQ_SIZE \
+	(RVB_SDSPI_CAP_REG_MAX_BLOCKS_RESET * 512)
 #define RVB_SDSPI_TIMEOUT_MS		5000
-
-enum rvb_sdspi_rsp {
-	RVB_SDSPI_RSP_NONE,
-	RVB_SDSPI_RSP_R1,
-	RVB_SDSPI_RSP_R1B,
-	RVB_SDSPI_RSP_R2,
-	RVB_SDSPI_RSP_R3,
-	RVB_SDSPI_RSP_R7,
-};
 
 struct rvb_sdspi_host {
 	struct mmc_host *mmc;
@@ -72,30 +28,30 @@ struct rvb_sdspi_host {
 static u32 rvb_sdspi_response_type(const struct mmc_command *cmd)
 {
 	if (!(cmd->flags & MMC_RSP_SPI_S1))
-		return RVB_SDSPI_RSP_NONE;
+		return RVB_SDSPI_CMD_CTRL_REG_RSP_TYPE_NONE;
 	if (cmd->flags & MMC_RSP_SPI_B4)
-		return cmd->opcode == SD_SEND_IF_COND ? RVB_SDSPI_RSP_R7 :
-			RVB_SDSPI_RSP_R3;
+		return cmd->opcode == SD_SEND_IF_COND ? RVB_SDSPI_CMD_CTRL_REG_RSP_TYPE_R7 :
+			RVB_SDSPI_CMD_CTRL_REG_RSP_TYPE_R3;
 	if (cmd->flags & MMC_RSP_SPI_S2)
-		return RVB_SDSPI_RSP_R2;
+		return RVB_SDSPI_CMD_CTRL_REG_RSP_TYPE_R2;
 	if (cmd->flags & MMC_RSP_SPI_BUSY)
-		return RVB_SDSPI_RSP_R1B;
-	return RVB_SDSPI_RSP_R1;
+		return RVB_SDSPI_CMD_CTRL_REG_RSP_TYPE_R1B;
+	return RVB_SDSPI_CMD_CTRL_REG_RSP_TYPE_R1;
 }
 
 static int rvb_sdspi_status_error(struct rvb_sdspi_host *host,
 				  struct mmc_command *cmd,
 				  struct mmc_data *data)
 {
-	u32 cmd_status = readl(host->base + RVB_SDSPI_REG_CMD_STATUS);
-	u32 data_status = readl(host->base + RVB_SDSPI_REG_DATA_STATUS);
+	u32 cmd_status = readl(host->base + RVB_SDSPI_CMD_STATUS_REG_OFFSET);
+	u32 data_status = readl(host->base + RVB_SDSPI_DATA_STATUS_REG_OFFSET);
 
-	if (!(cmd_status & RVB_SDSPI_CMD_ERROR) &&
-	    (!data || !(data_status & RVB_SDSPI_DATA_ERROR)))
+	if (!(cmd_status & RVB_SDSPI_CMD_STATUS_REG_ERROR_MASK) &&
+	    (!data || !(data_status & RVB_SDSPI_DATA_STATUS_REG_ERROR_MASK)))
 		return 0;
-	if (cmd_status & RVB_SDSPI_CMD_TIMEOUT)
+	if (cmd_status & RVB_SDSPI_CMD_STATUS_REG_TIMEOUT_MASK)
 		return -ETIMEDOUT;
-	if (cmd_status & RVB_SDSPI_CMD_ILLEGAL)
+	if (cmd_status & RVB_SDSPI_CMD_STATUS_REG_ILLEGAL_MASK)
 		return -EOPNOTSUPP;
 	return -EIO;
 }
@@ -109,32 +65,32 @@ static int rvb_sdspi_exec(struct rvb_sdspi_host *host,
 	int ret;
 
 	reinit_completion(&host->done);
-	writel(RVB_SDSPI_IRQ_MASK,
-	       host->base + RVB_SDSPI_REG_IRQ_STATUS);
-	writel(cmd->arg, host->base + RVB_SDSPI_REG_CMD_ARG);
+	writel(RVB_SDSPI_IRQ_STATUS_REG_MASK,
+	       host->base + RVB_SDSPI_IRQ_STATUS_REG_OFFSET);
+	writel(cmd->arg, host->base + RVB_SDSPI_CMD_ARG_REG_OFFSET);
 
 	ctrl = cmd->opcode |
-	       (rvb_sdspi_response_type(cmd) << RVB_SDSPI_CMD_RSP_SHIFT);
+	       (rvb_sdspi_response_type(cmd) << RVB_SDSPI_CMD_CTRL_REG_RSP_TYPE_SHIFT);
 	if (data) {
 		writel(lower_32_bits(dma_addr),
-		       host->base + RVB_SDSPI_REG_DMA_ADDR);
-		writel(data->blksz, host->base + RVB_SDSPI_REG_BLOCK_SIZE);
-		writel(data->blocks, host->base + RVB_SDSPI_REG_BLOCK_COUNT);
-		ctrl |= RVB_SDSPI_CMD_DATA;
+		       host->base + RVB_SDSPI_DMA_ADDR_REG_OFFSET);
+		writel(data->blksz, host->base + RVB_SDSPI_BLOCK_SIZE_REG_OFFSET);
+		writel(data->blocks, host->base + RVB_SDSPI_BLOCK_COUNT_REG_OFFSET);
+		ctrl |= RVB_SDSPI_CMD_CTRL_REG_DATA_MASK;
 		if (data->flags & MMC_DATA_WRITE)
-			ctrl |= RVB_SDSPI_CMD_WRITE;
+			ctrl |= RVB_SDSPI_CMD_CTRL_REG_WRITE_MASK;
 	}
 
-	writel(ctrl | RVB_SDSPI_CMD_START,
-	       host->base + RVB_SDSPI_REG_CMD_CTRL);
+	writel(ctrl | RVB_SDSPI_CMD_CTRL_REG_START_MASK,
+	       host->base + RVB_SDSPI_CMD_CTRL_REG_OFFSET);
 	timeout = wait_for_completion_timeout(&host->done,
 		msecs_to_jiffies(RVB_SDSPI_TIMEOUT_MS));
 	if (!timeout)
 		return -ETIMEDOUT;
 
 	ret = rvb_sdspi_status_error(host, cmd, data);
-	cmd->resp[0] = readl(host->base + RVB_SDSPI_REG_RESP0);
-	cmd->resp[1] = readl(host->base + RVB_SDSPI_REG_RESP1);
+	cmd->resp[0] = readl(host->base + RVB_SDSPI_RESP0_REG_OFFSET);
+	cmd->resp[1] = readl(host->base + RVB_SDSPI_RESP1_REG_OFFSET);
 	return ret;
 }
 
@@ -230,8 +186,8 @@ static void rvb_sdspi_request(struct mmc_host *mmc, struct mmc_request *mrq)
 {
 	struct rvb_sdspi_host *host = mmc_priv(mmc);
 
-	if (!(readl(host->base + RVB_SDSPI_REG_STATUS) &
-	      RVB_SDSPI_STATUS_CARD_PRESENT)) {
+	if (!(readl(host->base + RVB_SDSPI_STATUS_REG_OFFSET) &
+	      RVB_SDSPI_STATUS_REG_CARD_PRESENT_MASK)) {
 		mrq->cmd->error = -ENOMEDIUM;
 		mmc_request_done(mmc, mrq);
 		return;
@@ -255,27 +211,27 @@ static void rvb_sdspi_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	if (ios->clock && ios->clock != host->clock) {
 		div = DIV_ROUND_UP(100000000U, ios->clock);
-		writel(div, host->base + RVB_SDSPI_REG_CLOCK);
+		writel(div, host->base + RVB_SDSPI_CLOCK_REG_OFFSET);
 		host->clock = ios->clock;
 	}
-	writel(ios->power_mode == MMC_POWER_OFF ? 0 : RVB_SDSPI_CTRL_ENABLE,
-	       host->base + RVB_SDSPI_REG_CTRL);
+	writel(ios->power_mode == MMC_POWER_OFF ? 0 : RVB_SDSPI_CTRL_REG_ENABLE_MASK,
+	       host->base + RVB_SDSPI_CTRL_REG_OFFSET);
 }
 
 static int rvb_sdspi_get_cd(struct mmc_host *mmc)
 {
 	struct rvb_sdspi_host *host = mmc_priv(mmc);
 
-	return !!(readl(host->base + RVB_SDSPI_REG_STATUS) &
-		  RVB_SDSPI_STATUS_CARD_PRESENT);
+	return !!(readl(host->base + RVB_SDSPI_STATUS_REG_OFFSET) &
+		  RVB_SDSPI_STATUS_REG_CARD_PRESENT_MASK);
 }
 
 static int rvb_sdspi_get_ro(struct mmc_host *mmc)
 {
 	struct rvb_sdspi_host *host = mmc_priv(mmc);
 
-	return !!(readl(host->base + RVB_SDSPI_REG_STATUS) &
-		  RVB_SDSPI_STATUS_CARD_RO);
+	return !!(readl(host->base + RVB_SDSPI_STATUS_REG_OFFSET) &
+		  RVB_SDSPI_STATUS_REG_CARD_RO_MASK);
 }
 
 static const struct mmc_host_ops rvb_sdspi_ops = {
@@ -288,12 +244,13 @@ static const struct mmc_host_ops rvb_sdspi_ops = {
 static irqreturn_t rvb_sdspi_irq(int irq, void *data)
 {
 	struct rvb_sdspi_host *host = data;
-	u32 status = readl(host->base + RVB_SDSPI_REG_IRQ_STATUS);
+	u32 status = readl(host->base + RVB_SDSPI_IRQ_STATUS_REG_OFFSET);
 
 	if (!status)
 		return IRQ_NONE;
-	writel(status, host->base + RVB_SDSPI_REG_IRQ_STATUS);
-	if (status & (RVB_SDSPI_IRQ_CMD_DONE | RVB_SDSPI_IRQ_ERROR))
+	writel(status, host->base + RVB_SDSPI_IRQ_STATUS_REG_OFFSET);
+	if (status & (RVB_SDSPI_IRQ_STATUS_REG_CMD_DONE_MASK |
+		      RVB_SDSPI_IRQ_STATUS_REG_ERROR_MASK))
 		complete(&host->done);
 	return IRQ_HANDLED;
 }
@@ -323,7 +280,7 @@ static int rvb_sdspi_probe(struct platform_device *pdev)
 	host->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(host->base))
 		return PTR_ERR(host->base);
-	if (readl(host->base + RVB_SDSPI_REG_VERSION) != RVB_SDSPI_VERSION)
+	if (readl(host->base + RVB_SDSPI_VERSION_REG_OFFSET) != RVB_SDSPI_VERSION_REG_RESET)
 		return dev_err_probe(dev, -ENODEV,
 				     "unsupported controller version\n");
 
@@ -348,7 +305,7 @@ static int rvb_sdspi_probe(struct platform_device *pdev)
 	mmc->f_min = 400000;
 	mmc->f_max = 25000000;
 	mmc->max_blk_size = 512;
-	mmc->max_blk_count = RVB_SDSPI_MAX_BLOCKS;
+	mmc->max_blk_count = RVB_SDSPI_CAP_REG_MAX_BLOCKS_RESET;
 	mmc->max_req_size = RVB_SDSPI_MAX_REQ_SIZE;
 	mmc->max_seg_size = RVB_SDSPI_MAX_REQ_SIZE;
 	mmc->max_segs = 1;
@@ -357,11 +314,12 @@ static int rvb_sdspi_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	platform_set_drvdata(pdev, host);
-	writel(RVB_SDSPI_IRQ_MASK,
-	       host->base + RVB_SDSPI_REG_IRQ_STATUS);
-	writel(RVB_SDSPI_IRQ_CMD_DONE | RVB_SDSPI_IRQ_DATA_DONE |
-	       RVB_SDSPI_IRQ_ERROR,
-	       host->base + RVB_SDSPI_REG_IRQ_ENABLE);
+	writel(RVB_SDSPI_IRQ_STATUS_REG_MASK,
+	       host->base + RVB_SDSPI_IRQ_STATUS_REG_OFFSET);
+	writel(RVB_SDSPI_IRQ_ENABLE_REG_CMD_DONE_MASK |
+	       RVB_SDSPI_IRQ_ENABLE_REG_DATA_DONE_MASK |
+	       RVB_SDSPI_IRQ_ENABLE_REG_ERROR_MASK,
+	       host->base + RVB_SDSPI_IRQ_ENABLE_REG_OFFSET);
 
 	ret = mmc_add_host(mmc);
 	if (ret)

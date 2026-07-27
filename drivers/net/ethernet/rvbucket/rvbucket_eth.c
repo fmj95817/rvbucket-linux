@@ -9,34 +9,7 @@
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-
-#define RVB_ETH_REG_VERSION		0x00
-#define RVB_ETH_REG_CTRL		0x08
-#define RVB_ETH_REG_STATUS		0x0c
-#define RVB_ETH_REG_MAC_LO		0x10
-#define RVB_ETH_REG_MAC_HI		0x14
-#define RVB_ETH_REG_TX_DESC_BASE	0x20
-#define RVB_ETH_REG_TX_RING_SIZE	0x24
-#define RVB_ETH_REG_TX_TAIL		0x28
-#define RVB_ETH_REG_TX_HEAD		0x2c
-#define RVB_ETH_REG_RX_DESC_BASE	0x30
-#define RVB_ETH_REG_RX_RING_SIZE	0x34
-#define RVB_ETH_REG_RX_TAIL		0x38
-#define RVB_ETH_REG_RX_HEAD		0x3c
-#define RVB_ETH_REG_IRQ_STATUS		0x40
-#define RVB_ETH_REG_IRQ_ENABLE		0x44
-
-#define RVB_ETH_VERSION			0x00010000
-#define RVB_ETH_CTRL_ENABLE		BIT(0)
-#define RVB_ETH_CTRL_SW_RESET		BIT(31)
-#define RVB_ETH_STATUS_LINK_UP		BIT(1)
-
-#define RVB_ETH_IRQ_TX			BIT(0)
-#define RVB_ETH_IRQ_RX			BIT(1)
-#define RVB_ETH_IRQ_LINK		BIT(2)
-#define RVB_ETH_IRQ_RX_DROP		BIT(3)
-#define RVB_ETH_IRQ_ERROR		BIT(4)
-#define RVB_ETH_IRQ_MASK		GENMASK(4, 0)
+#include "soc/rvbucket/regs/eth.h"
 
 #define RVB_ETH_DESC_CTRL_IRQ		BIT(31)
 #define RVB_ETH_DESC_STATUS_LEN		GENMASK(15, 0)
@@ -91,13 +64,13 @@ static void rvb_eth_set_hw_mac(struct rvb_eth *priv)
 	u32 lo = mac[0] | (mac[1] << 8) | (mac[2] << 16) | (mac[3] << 24);
 	u32 hi = mac[4] | (mac[5] << 8);
 
-	writel(lo, priv->base + RVB_ETH_REG_MAC_LO);
-	writel(hi, priv->base + RVB_ETH_REG_MAC_HI);
+	writel(lo, priv->base + RVB_ETH_MAC_LO_REG_OFFSET);
+	writel(hi, priv->base + RVB_ETH_MAC_HI_REG_OFFSET);
 }
 
 static void rvb_eth_update_link(struct rvb_eth *priv)
 {
-	if (readl(priv->base + RVB_ETH_REG_STATUS) & RVB_ETH_STATUS_LINK_UP)
+	if (readl(priv->base + RVB_ETH_STATUS_REG_OFFSET) & RVB_ETH_STATUS_REG_LINK_UP_MASK)
 		netif_carrier_on(priv->ndev);
 	else
 		netif_carrier_off(priv->ndev);
@@ -106,7 +79,7 @@ static void rvb_eth_update_link(struct rvb_eth *priv)
 static void rvb_eth_tx_clean(struct rvb_eth *priv)
 {
 	struct net_device *ndev = priv->ndev;
-	u32 head = readl(priv->base + RVB_ETH_REG_TX_HEAD);
+	u32 head = readl(priv->base + RVB_ETH_TX_HEAD_REG_OFFSET);
 
 	dma_rmb();
 	while (priv->tx_cons != head) {
@@ -155,7 +128,7 @@ static void rvb_eth_refill_rx(struct rvb_eth *priv, u32 slot)
 static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 {
 	struct net_device *ndev = priv->ndev;
-	u32 head = readl(priv->base + RVB_ETH_REG_RX_HEAD);
+	u32 head = readl(priv->base + RVB_ETH_RX_HEAD_REG_OFFSET);
 	int work = 0;
 
 	dma_rmb();
@@ -197,7 +170,7 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 		dma_wmb();
 		priv->rx_cons++;
 		priv->rx_tail++;
-		writel(priv->rx_tail, priv->base + RVB_ETH_REG_RX_TAIL);
+		writel(priv->rx_tail, priv->base + RVB_ETH_RX_TAIL_REG_OFFSET);
 		work++;
 	}
 	return work;
@@ -222,16 +195,16 @@ static int rvb_eth_poll(struct napi_struct *napi, int budget)
 static irqreturn_t rvb_eth_irq(int irq, void *data)
 {
 	struct rvb_eth *priv = data;
-	u32 status = readl(priv->base + RVB_ETH_REG_IRQ_STATUS);
+	u32 status = readl(priv->base + RVB_ETH_IRQ_STATUS_REG_OFFSET);
 
 	if (!status)
 		return IRQ_NONE;
-	writel(status, priv->base + RVB_ETH_REG_IRQ_STATUS);
-	if (status & RVB_ETH_IRQ_ERROR)
+	writel(status, priv->base + RVB_ETH_IRQ_STATUS_REG_OFFSET);
+	if (status & RVB_ETH_IRQ_STATUS_REG_ERROR_MASK)
 		priv->ndev->stats.rx_errors++;
-	if (status & RVB_ETH_IRQ_RX_DROP)
+	if (status & RVB_ETH_IRQ_STATUS_REG_RX_DROP_MASK)
 		priv->ndev->stats.rx_dropped++;
-	if (status & RVB_ETH_IRQ_MASK)
+	if (status & RVB_ETH_IRQ_STATUS_REG_MASK)
 		napi_schedule_irqoff(&priv->napi);
 	return IRQ_HANDLED;
 }
@@ -281,7 +254,7 @@ static netdev_tx_t rvb_eth_start_xmit(struct sk_buff *skb,
 			DMA_BIDIRECTIONAL);
 	dma_wmb();
 	priv->tx_prod++;
-	writel(priv->tx_prod, priv->base + RVB_ETH_REG_TX_TAIL);
+	writel(priv->tx_prod, priv->base + RVB_ETH_TX_TAIL_REG_OFFSET);
 	netif_trans_update(ndev);
 	if (priv->tx_prod - priv->tx_cons == RVB_ETH_RING_SIZE)
 		netif_stop_queue(ndev);
@@ -408,21 +381,22 @@ static int rvb_eth_open(struct net_device *ndev)
 		priv->rx_tail++;
 	}
 
-	writel(RVB_ETH_CTRL_SW_RESET, priv->base + RVB_ETH_REG_CTRL);
+	writel(RVB_ETH_CTRL_REG_SW_RESET_MASK, priv->base + RVB_ETH_CTRL_REG_OFFSET);
 	rvb_eth_set_hw_mac(priv);
 	writel(lower_32_bits(priv->tx_desc_dma),
-	       priv->base + RVB_ETH_REG_TX_DESC_BASE);
-	writel(RVB_ETH_RING_SIZE, priv->base + RVB_ETH_REG_TX_RING_SIZE);
+	       priv->base + RVB_ETH_TX_DESC_BASE_REG_OFFSET);
+	writel(RVB_ETH_RING_SIZE, priv->base + RVB_ETH_TX_RING_SIZE_REG_OFFSET);
 	writel(lower_32_bits(priv->rx_desc_dma),
-	       priv->base + RVB_ETH_REG_RX_DESC_BASE);
-	writel(RVB_ETH_RING_SIZE, priv->base + RVB_ETH_REG_RX_RING_SIZE);
+	       priv->base + RVB_ETH_RX_DESC_BASE_REG_OFFSET);
+	writel(RVB_ETH_RING_SIZE, priv->base + RVB_ETH_RX_RING_SIZE_REG_OFFSET);
 	dma_wmb();
-	writel(priv->rx_tail, priv->base + RVB_ETH_REG_RX_TAIL);
-	writel(RVB_ETH_IRQ_MASK, priv->base + RVB_ETH_REG_IRQ_STATUS);
-	writel(RVB_ETH_IRQ_MASK, priv->base + RVB_ETH_REG_IRQ_ENABLE);
+	writel(priv->rx_tail, priv->base + RVB_ETH_RX_TAIL_REG_OFFSET);
+	writel(RVB_ETH_IRQ_STATUS_REG_MASK, priv->base + RVB_ETH_IRQ_STATUS_REG_OFFSET);
+	writel(RVB_ETH_IRQ_ENABLE_REG_MASK,
+	       priv->base + RVB_ETH_IRQ_ENABLE_REG_OFFSET);
 	napi_enable(&priv->napi);
 	netif_carrier_off(ndev);
-	writel(RVB_ETH_CTRL_ENABLE, priv->base + RVB_ETH_REG_CTRL);
+	writel(RVB_ETH_CTRL_REG_ENABLE_MASK, priv->base + RVB_ETH_CTRL_REG_OFFSET);
 	netif_start_queue(ndev);
 	return 0;
 }
@@ -432,8 +406,8 @@ static int rvb_eth_stop(struct net_device *ndev)
 	struct rvb_eth *priv = netdev_priv(ndev);
 
 	netif_stop_queue(ndev);
-	writel(0, priv->base + RVB_ETH_REG_IRQ_ENABLE);
-	writel(0, priv->base + RVB_ETH_REG_CTRL);
+	writel(0, priv->base + RVB_ETH_IRQ_ENABLE_REG_OFFSET);
+	writel(0, priv->base + RVB_ETH_CTRL_REG_OFFSET);
 	napi_disable(&priv->napi);
 	rvb_eth_free_buffers(priv);
 	netif_carrier_off(ndev);
@@ -477,7 +451,7 @@ static int rvb_eth_probe(struct platform_device *pdev)
 	priv->irq = platform_get_irq(pdev, 0);
 	if (priv->irq < 0)
 		return priv->irq;
-	if (readl(priv->base + RVB_ETH_REG_VERSION) != RVB_ETH_VERSION)
+	if (readl(priv->base + RVB_ETH_VERSION_REG_OFFSET) != RVB_ETH_VERSION_REG_RESET)
 		return dev_err_probe(&pdev->dev, -ENODEV,
 				     "controller version mismatch\n");
 

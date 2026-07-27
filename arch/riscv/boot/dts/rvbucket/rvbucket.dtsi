@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <dt-bindings/soc/rvbucket-mmap.h>
+
 #define RVBUCKET_HART_NUM 2
 
 / {
@@ -71,16 +73,16 @@
 		ranges;
 		interrupt-parent = <&plic>;
 
-		uart0: serial@30000000 {
+		uart0: serial@RVB_UART_UNIT_ADDR {
 			compatible = "rvbucket,uart";
-			reg = <0x30000000 0x10>;
+			reg = <RVB_UART_BASE RVB_UART_SIZE>;
 			interrupts = <1>;
 			current-speed = <115200>;
 		};
 
-		gpio0: gpio@30001000 {
+		gpio0: gpio@RVB_GPIO_UNIT_ADDR {
 			compatible = "rvbucket,gpio";
-			reg = <0x30001000 0x10>;
+			reg = <RVB_GPIO_BASE RVB_GPIO_SIZE>;
 			interrupts = <2>;
 			gpio-controller;
 			#gpio-cells = <2>;
@@ -88,9 +90,9 @@
 			#interrupt-cells = <2>;
 		};
 
-		sdspi0: mmc@30100000 {
+		sdspi0: mmc@RVB_SDSPI_UNIT_ADDR {
 			compatible = "rvbucket,sdspi";
-			reg = <0x30100000 0x1000>;
+			reg = <RVB_SDSPI_BASE RVB_SDSPI_SIZE>;
 			interrupts = <4>;
 			bus-width = <1>;
 			dma-noncoherent;
@@ -98,17 +100,17 @@
 			no-sdio;
 		};
 
-		ethernet0: ethernet@30101000 {
+		ethernet0: ethernet@RVB_ETH_UNIT_ADDR {
 			compatible = "rvbucket,eth";
-			reg = <0x30101000 0x1000>;
+			reg = <RVB_ETH_BASE RVB_ETH_SIZE>;
 			interrupts = <5>;
 			local-mac-address = [02 00 00 00 00 01];
 			dma-noncoherent;
 		};
 
-		plic: interrupt-controller@31100000 {
+		plic: interrupt-controller@RVB_PLIC_UNIT_ADDR {
 			compatible = "sifive,plic-1.0.0";
-			reg = <0x31100000 0x400000>;
+			reg = <RVB_PLIC_BASE RVB_PLIC_SIZE>;
 			#interrupt-cells = <1>;
 			interrupt-controller;
 			riscv,ndev = <32>;
