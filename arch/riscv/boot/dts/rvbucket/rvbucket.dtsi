@@ -13,7 +13,7 @@
 		bootargs = "root=/dev/ram rw console=ttyRVB0 earlycon=sbi loglevel=8";
 		stdout-path = "serial0:115200n8";
 		linux,initrd-start = <0x45000000>;
-		linux,initrd-end = <0x45d3d600>;
+		linux,initrd-end = <0x45dd9400>;
 		rng-seed = [00 01 02 03 04 05 06 07
 			08 09 0a 0b 0c 0d 0e 0f
 			10 11 12 13 14 15 16 17
@@ -22,6 +22,16 @@
 
 	aliases {
 		serial0 = &uart0;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		pcm_ring: pcm-ring@4c000000 {
+			reg = <0x4c000000 0x04000000>;
+		};
 	};
 
 	cpus {
@@ -105,6 +115,14 @@
 			reg = <RVB_ETH_BASE RVB_ETH_SIZE>;
 			interrupts = <5>;
 			local-mac-address = [02 00 00 00 00 01];
+			dma-noncoherent;
+		};
+
+		pcm0: pcm@RVB_PCM_UNIT_ADDR {
+			compatible = "rvbucket,pcm";
+			reg = <RVB_PCM_BASE RVB_PCM_SIZE>;
+			interrupts = <6>;
+			memory-region = <&pcm_ring>;
 			dma-noncoherent;
 		};
 

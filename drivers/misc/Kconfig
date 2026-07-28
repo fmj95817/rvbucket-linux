@@ -5,6 +5,13 @@
 
 menu "Misc devices"
 
+config RVBUCKET_PCM
+	tristate "RVBucket performance counter monitor"
+	depends on OF
+	help
+	  Automatic time-window sampling and DMA trace support for the
+	  RVBucket performance counter monitor.
+
 config SENSORS_LIS3LV02D
 	tristate
 	depends on INPUT
