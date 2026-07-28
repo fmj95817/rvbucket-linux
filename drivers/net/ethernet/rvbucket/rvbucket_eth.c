@@ -51,7 +51,7 @@ struct rvb_eth {
 	struct rvb_eth_desc *rx_desc;
 	dma_addr_t rx_desc_dma;
 	bool rx_desc_mapped;
-	u8 *rx_buffer[RVB_ETH_RING_SIZE];
+	struct sk_buff *rx_skb[RVB_ETH_RING_SIZE];
 	dma_addr_t rx_buffer_dma[RVB_ETH_RING_SIZE];
 	bool rx_buffer_mapped[RVB_ETH_RING_SIZE];
 	u32 rx_cons;
@@ -74,6 +74,17 @@ static void rvb_eth_update_link(struct rvb_eth *priv)
 		netif_carrier_on(priv->ndev);
 	else
 		netif_carrier_off(priv->ndev);
+}
+
+static void rvb_eth_enable_irqs(struct rvb_eth *priv)
+{
+	writel(RVB_ETH_IRQ_ENABLE_REG_MASK,
+	       priv->base + RVB_ETH_IRQ_ENABLE_REG_OFFSET);
+}
+
+static void rvb_eth_disable_irqs(struct rvb_eth *priv)
+{
+	writel(0, priv->base + RVB_ETH_IRQ_ENABLE_REG_OFFSET);
 }
 
 static void rvb_eth_tx_clean(struct rvb_eth *priv)
@@ -125,6 +136,34 @@ static void rvb_eth_refill_rx(struct rvb_eth *priv, u32 slot)
 			sizeof(*priv->rx_desc), DMA_BIDIRECTIONAL);
 }
 
+static int rvb_eth_alloc_rx_skb(struct rvb_eth *priv, gfp_t gfp,
+				struct sk_buff **skb_out,
+				dma_addr_t *dma_out)
+{
+	struct sk_buff *skb;
+	dma_addr_t dma;
+
+	skb = __netdev_alloc_skb(priv->ndev, RVB_ETH_MAX_FRAME, gfp);
+	if (!skb)
+		return -ENOMEM;
+	dma = dma_map_single(priv->dev, skb->data, RVB_ETH_MAX_FRAME,
+			     DMA_FROM_DEVICE);
+	if (dma_mapping_error(priv->dev, dma))
+		goto err_free;
+	if (upper_32_bits(dma) || !IS_ALIGNED(dma, 4))
+		goto err_unmap;
+
+	*skb_out = skb;
+	*dma_out = dma;
+	return 0;
+
+err_unmap:
+	dma_unmap_single(priv->dev, dma, RVB_ETH_MAX_FRAME, DMA_FROM_DEVICE);
+err_free:
+	dev_kfree_skb_any(skb);
+	return -ENOMEM;
+}
+
 static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 {
 	struct net_device *ndev = priv->ndev;
@@ -135,7 +174,6 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 	while (priv->rx_cons != head && work < budget) {
 		u32 slot = priv->rx_cons & (RVB_ETH_RING_SIZE - 1);
 		struct rvb_eth_desc *desc = &priv->rx_desc[slot];
-		struct sk_buff *skb;
 		u32 status;
 		u32 len;
 
@@ -145,18 +183,42 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 		dma_rmb();
 		status = READ_ONCE(desc->status);
 		len = status & RVB_ETH_DESC_STATUS_LEN;
-		dma_sync_single_for_cpu(priv->dev, priv->rx_buffer_dma[slot],
-					RVB_ETH_MAX_FRAME, DMA_FROM_DEVICE);
 		if (!(status & RVB_ETH_DESC_STATUS_DONE) ||
 		    (status & RVB_ETH_DESC_STATUS_ERROR) ||
 		    len > RVB_ETH_MAX_FRAME) {
+			dma_sync_single_for_cpu(priv->dev,
+						priv->rx_buffer_dma[slot],
+						RVB_ETH_MAX_FRAME,
+						DMA_FROM_DEVICE);
+			dma_sync_single_for_device(priv->dev,
+						   priv->rx_buffer_dma[slot],
+						   RVB_ETH_MAX_FRAME,
+						   DMA_FROM_DEVICE);
 			ndev->stats.rx_errors++;
 		} else {
-			skb = netdev_alloc_skb_ip_align(ndev, len);
-			if (!skb) {
+			struct sk_buff *new_skb;
+			struct sk_buff *skb = priv->rx_skb[slot];
+			dma_addr_t new_dma;
+
+			if (rvb_eth_alloc_rx_skb(priv, GFP_ATOMIC, &new_skb,
+						 &new_dma)) {
+				dma_sync_single_for_cpu(priv->dev,
+							priv->rx_buffer_dma[slot],
+							RVB_ETH_MAX_FRAME,
+							DMA_FROM_DEVICE);
+				dma_sync_single_for_device(priv->dev,
+							   priv->rx_buffer_dma[slot],
+							   RVB_ETH_MAX_FRAME,
+							   DMA_FROM_DEVICE);
 				ndev->stats.rx_dropped++;
 			} else {
-				skb_put_data(skb, priv->rx_buffer[slot], len);
+				dma_unmap_single(priv->dev,
+						 priv->rx_buffer_dma[slot],
+						 RVB_ETH_MAX_FRAME,
+						 DMA_FROM_DEVICE);
+				priv->rx_skb[slot] = new_skb;
+				priv->rx_buffer_dma[slot] = new_dma;
+				skb_put(skb, len);
 				skb->protocol = eth_type_trans(skb, ndev);
 				napi_gro_receive(&priv->napi, skb);
 				ndev->stats.rx_packets++;
@@ -164,8 +226,6 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 			}
 		}
 
-		dma_sync_single_for_device(priv->dev, priv->rx_buffer_dma[slot],
-					   RVB_ETH_MAX_FRAME, DMA_FROM_DEVICE);
 		rvb_eth_refill_rx(priv, slot);
 		dma_wmb();
 		priv->rx_cons++;
@@ -187,8 +247,8 @@ static int rvb_eth_poll(struct napi_struct *napi, int budget)
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
 	work = rvb_eth_rx_poll(priv, budget);
 	rvb_eth_update_link(priv);
-	if (work < budget)
-		napi_complete_done(napi, work);
+	if (work < budget && napi_complete_done(napi, work))
+		rvb_eth_enable_irqs(priv);
 	return work;
 }
 
@@ -199,6 +259,7 @@ static irqreturn_t rvb_eth_irq(int irq, void *data)
 
 	if (!status)
 		return IRQ_NONE;
+	rvb_eth_disable_irqs(priv);
 	writel(status, priv->base + RVB_ETH_IRQ_STATUS_REG_OFFSET);
 	if (status & RVB_ETH_IRQ_STATUS_REG_ERROR_MASK)
 		priv->ndev->stats.rx_errors++;
@@ -233,7 +294,6 @@ static netdev_tx_t rvb_eth_start_xmit(struct sk_buff *skb,
 	}
 
 	spin_lock_irqsave(&priv->tx_lock, flags);
-	rvb_eth_tx_clean(priv);
 	if (priv->tx_prod - priv->tx_cons == RVB_ETH_RING_SIZE) {
 		netif_stop_queue(ndev);
 		spin_unlock_irqrestore(&priv->tx_lock, flags);
@@ -243,8 +303,9 @@ static netdev_tx_t rvb_eth_start_xmit(struct sk_buff *skb,
 	desc = &priv->tx_desc[slot];
 	priv->tx_skb[slot] = skb;
 	memcpy(priv->tx_buffer[slot], skb->data, skb->len);
-	dma_sync_single_for_device(priv->dev, priv->tx_buffer_dma[slot],
-					   RVB_ETH_MAX_FRAME, DMA_TO_DEVICE);
+	dma_sync_single_range_for_device(priv->dev,
+			priv->tx_buffer_dma[slot], 0, skb->len,
+			DMA_TO_DEVICE);
 	WRITE_ONCE(desc->addr, lower_32_bits(priv->tx_buffer_dma[slot]));
 	WRITE_ONCE(desc->ctrl, skb->len | RVB_ETH_DESC_CTRL_IRQ);
 	WRITE_ONCE(desc->status, 0);
@@ -285,9 +346,9 @@ static void rvb_eth_free_buffers(struct rvb_eth *priv)
 					 RVB_ETH_MAX_FRAME, DMA_FROM_DEVICE);
 			priv->rx_buffer_mapped[i] = false;
 		}
-		if (priv->rx_buffer[i]) {
-			kfree(priv->rx_buffer[i]);
-			priv->rx_buffer[i] = NULL;
+		if (priv->rx_skb[i]) {
+			dev_kfree_skb_any(priv->rx_skb[i]);
+			priv->rx_skb[i] = NULL;
 		}
 	}
 	if (priv->tx_desc_mapped) {
@@ -336,23 +397,20 @@ static int rvb_eth_alloc_buffers(struct rvb_eth *priv)
 
 	for (u32 i = 0; i < RVB_ETH_RING_SIZE; i++) {
 		priv->tx_buffer[i] = kmalloc(RVB_ETH_MAX_FRAME, GFP_KERNEL);
-		priv->rx_buffer[i] = kmalloc(RVB_ETH_MAX_FRAME, GFP_KERNEL);
-		if (!priv->tx_buffer[i] || !priv->rx_buffer[i])
+		if (!priv->tx_buffer[i])
 			goto err;
 		priv->tx_buffer_dma[i] = dma_map_single(priv->dev,
 			priv->tx_buffer[i], RVB_ETH_MAX_FRAME, DMA_TO_DEVICE);
 		if (dma_mapping_error(priv->dev, priv->tx_buffer_dma[i]))
 			goto err;
 		priv->tx_buffer_mapped[i] = true;
-		priv->rx_buffer_dma[i] = dma_map_single(priv->dev,
-			priv->rx_buffer[i], RVB_ETH_MAX_FRAME, DMA_FROM_DEVICE);
-		if (dma_mapping_error(priv->dev, priv->rx_buffer_dma[i]))
+		if (rvb_eth_alloc_rx_skb(priv, GFP_KERNEL,
+					 &priv->rx_skb[i],
+					 &priv->rx_buffer_dma[i]))
 			goto err;
 		priv->rx_buffer_mapped[i] = true;
 		if (upper_32_bits(priv->tx_buffer_dma[i]) ||
-		    upper_32_bits(priv->rx_buffer_dma[i]) ||
-		    !IS_ALIGNED(priv->tx_buffer_dma[i], 4) ||
-		    !IS_ALIGNED(priv->rx_buffer_dma[i], 4))
+		    !IS_ALIGNED(priv->tx_buffer_dma[i], 4))
 			goto err;
 		dma_sync_single_for_cpu(priv->dev, priv->tx_buffer_dma[i],
 					RVB_ETH_MAX_FRAME, DMA_TO_DEVICE);
@@ -392,9 +450,8 @@ static int rvb_eth_open(struct net_device *ndev)
 	dma_wmb();
 	writel(priv->rx_tail, priv->base + RVB_ETH_RX_TAIL_REG_OFFSET);
 	writel(RVB_ETH_IRQ_STATUS_REG_MASK, priv->base + RVB_ETH_IRQ_STATUS_REG_OFFSET);
-	writel(RVB_ETH_IRQ_ENABLE_REG_MASK,
-	       priv->base + RVB_ETH_IRQ_ENABLE_REG_OFFSET);
 	napi_enable(&priv->napi);
+	rvb_eth_enable_irqs(priv);
 	netif_carrier_off(ndev);
 	writel(RVB_ETH_CTRL_REG_ENABLE_MASK, priv->base + RVB_ETH_CTRL_REG_OFFSET);
 	netif_start_queue(ndev);
@@ -406,7 +463,7 @@ static int rvb_eth_stop(struct net_device *ndev)
 	struct rvb_eth *priv = netdev_priv(ndev);
 
 	netif_stop_queue(ndev);
-	writel(0, priv->base + RVB_ETH_IRQ_ENABLE_REG_OFFSET);
+	rvb_eth_disable_irqs(priv);
 	writel(0, priv->base + RVB_ETH_CTRL_REG_OFFSET);
 	napi_disable(&priv->napi);
 	rvb_eth_free_buffers(priv);
