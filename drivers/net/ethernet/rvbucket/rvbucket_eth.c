@@ -10,12 +10,15 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <net/page_pool/helpers.h>
+#include <asm/csr.h>
 #include "soc/rvbucket/regs/eth.h"
 
 #define RVB_ETH_DESC_CTRL_IRQ		BIT(31)
 #define RVB_ETH_DESC_STATUS_LEN		GENMASK(15, 0)
 #define RVB_ETH_DESC_STATUS_DONE	BIT(16)
 #define RVB_ETH_DESC_STATUS_ERROR	BIT(17)
+#define RVB_ETH_DESC_STATUS_TCP_CHKSUM_CHECKED	BIT(21)
+#define RVB_ETH_DESC_STATUS_TCP_CHKSUM_BAD	BIT(22)
 
 #define RVB_ETH_IRQ_NAPI_MASK		(RVB_ETH_IRQ_STATUS_REG_TX_MASK | \
 					 RVB_ETH_IRQ_STATUS_REG_RX_MASK | \
@@ -37,6 +40,28 @@ struct rvb_eth_desc {
 };
 
 static_assert(sizeof(struct rvb_eth_desc) == RVB_ETH_DESC_STRIDE);
+
+struct rvb_eth_profile_stat {
+	u64 cycles;
+	u32 count;
+	u32 max_cycles;
+};
+
+struct rvb_eth_profile {
+	struct rvb_eth_profile_stat irq;
+	struct rvb_eth_profile_stat napi_poll;
+	struct rvb_eth_profile_stat tx_clean;
+	struct rvb_eth_profile_stat tx_consume;
+	struct rvb_eth_profile_stat rx_poll;
+	struct rvb_eth_profile_stat rx_desc;
+	struct rvb_eth_profile_stat rx_page_alloc;
+	struct rvb_eth_profile_stat rx_skb_prepare;
+	struct rvb_eth_profile_stat rx_stack;
+	struct rvb_eth_profile_stat rx_refill;
+	struct rvb_eth_profile_stat rx_tail;
+	struct rvb_eth_profile_stat napi_complete;
+	struct rvb_eth_profile_stat tx_xmit;
+};
 
 struct rvb_eth {
 	struct net_device *ndev;
@@ -63,7 +88,88 @@ struct rvb_eth {
 	struct page *rx_page[RVB_ETH_RING_SIZE];
 	u32 rx_cons;
 	u32 rx_tail;
+
+	struct rvb_eth_profile profile;
 };
+
+static __always_inline u32 rvb_eth_profile_start(void)
+{
+	return csr_read(CSR_CYCLE);
+}
+
+static __always_inline void
+rvb_eth_profile_end(struct rvb_eth_profile_stat *stat, u32 start)
+{
+	u32 cycles = csr_read(CSR_CYCLE) - start;
+
+	stat->cycles += cycles;
+	stat->count++;
+	if (cycles > stat->max_cycles)
+		stat->max_cycles = cycles;
+}
+
+static ssize_t rvb_eth_profile_emit(char *buf, ssize_t offset,
+				    const char *name,
+				    const struct rvb_eth_profile_stat *stat)
+{
+	return sysfs_emit_at(buf, offset, "%-16s %llu %u %llu %u\n",
+			     name, stat->cycles, stat->count,
+			     stat->count ? div_u64(stat->cycles,
+						   stat->count) : 0,
+			     stat->max_cycles);
+}
+
+static ssize_t hotpath_profile_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct rvb_eth *priv = netdev_priv(ndev);
+	ssize_t len = 0;
+
+	len += sysfs_emit_at(buf, len,
+			     "section          cycles count avg max\n");
+	len += rvb_eth_profile_emit(buf, len, "irq", &priv->profile.irq);
+	len += rvb_eth_profile_emit(buf, len, "napi_poll",
+				    &priv->profile.napi_poll);
+	len += rvb_eth_profile_emit(buf, len, "tx_clean",
+				    &priv->profile.tx_clean);
+	len += rvb_eth_profile_emit(buf, len, "tx_consume",
+				    &priv->profile.tx_consume);
+	len += rvb_eth_profile_emit(buf, len, "rx_poll",
+				    &priv->profile.rx_poll);
+	len += rvb_eth_profile_emit(buf, len, "rx_desc",
+				    &priv->profile.rx_desc);
+	len += rvb_eth_profile_emit(buf, len, "rx_page_alloc",
+				    &priv->profile.rx_page_alloc);
+	len += rvb_eth_profile_emit(buf, len, "rx_skb_prepare",
+				    &priv->profile.rx_skb_prepare);
+	len += rvb_eth_profile_emit(buf, len, "rx_stack",
+				    &priv->profile.rx_stack);
+	len += rvb_eth_profile_emit(buf, len, "rx_refill",
+				    &priv->profile.rx_refill);
+	len += rvb_eth_profile_emit(buf, len, "rx_tail",
+				    &priv->profile.rx_tail);
+	len += rvb_eth_profile_emit(buf, len, "napi_complete",
+				    &priv->profile.napi_complete);
+	len += rvb_eth_profile_emit(buf, len, "tx_xmit",
+				    &priv->profile.tx_xmit);
+	return len;
+}
+
+static ssize_t hotpath_profile_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct rvb_eth *priv = netdev_priv(ndev);
+
+	if (!sysfs_streq(buf, "reset"))
+		return -EINVAL;
+	memset(&priv->profile, 0, sizeof(priv->profile));
+	return count;
+}
+
+static DEVICE_ATTR_RW(hotpath_profile);
 
 static void rvb_eth_set_hw_mac(struct rvb_eth *priv)
 {
@@ -180,6 +286,7 @@ err_recycle:
 static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 {
 	struct net_device *ndev = priv->ndev;
+	u32 poll_start = rvb_eth_profile_start();
 	u32 head = readl(priv->base + RVB_ETH_RX_HEAD_REG_OFFSET);
 	int work = 0;
 
@@ -189,6 +296,7 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 		struct rvb_eth_desc *desc = &priv->rx_desc[slot];
 		u32 status;
 		u32 len;
+		u32 start;
 
 		if (priv->rx_cons == head) {
 			head = readl(priv->base + RVB_ETH_RX_HEAD_REG_OFFSET);
@@ -196,12 +304,14 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 			if (priv->rx_cons == head)
 				break;
 		}
+		start = rvb_eth_profile_start();
 		dma_sync_single_range_for_cpu(priv->dev, priv->rx_desc_dma,
 				slot * sizeof(*priv->rx_desc),
 				sizeof(*priv->rx_desc), DMA_BIDIRECTIONAL);
 		dma_rmb();
 		status = READ_ONCE(desc->status);
 		len = status & RVB_ETH_DESC_STATUS_LEN;
+		rvb_eth_profile_end(&priv->profile.rx_desc, start);
 		if (!(status & RVB_ETH_DESC_STATUS_DONE) ||
 		    (status & RVB_ETH_DESC_STATUS_ERROR) ||
 		    len > RVB_ETH_MAX_FRAME) {
@@ -211,10 +321,13 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 			struct page *page = priv->rx_page[slot];
 			struct sk_buff *skb;
 
+			start = rvb_eth_profile_start();
 			new_page = rvb_eth_alloc_rx_page(priv, GFP_ATOMIC);
+			rvb_eth_profile_end(&priv->profile.rx_page_alloc, start);
 			if (!new_page) {
 				ndev->stats.rx_dropped++;
 			} else {
+				start = rvb_eth_profile_start();
 				priv->rx_page[slot] = new_page;
 				page_pool_dma_sync_for_cpu(priv->rx_page_pool,
 							   page, 0, len);
@@ -229,23 +342,41 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 				skb_reserve(skb, RVB_ETH_RX_HEADROOM);
 				skb_put(skb, len);
 				skb_mark_for_recycle(skb);
+				skb->ip_summed = CHECKSUM_NONE;
+				if ((ndev->features & NETIF_F_RXCSUM) &&
+				    (status &
+				     RVB_ETH_DESC_STATUS_TCP_CHKSUM_CHECKED) &&
+				    !(status &
+				      RVB_ETH_DESC_STATUS_TCP_CHKSUM_BAD))
+					skb->ip_summed = CHECKSUM_UNNECESSARY;
 				skb->protocol = eth_type_trans(skb, ndev);
+				rvb_eth_profile_end(&priv->profile.rx_skb_prepare,
+						    start);
+				start = rvb_eth_profile_start();
 				napi_gro_receive(&priv->napi, skb);
+				rvb_eth_profile_end(&priv->profile.rx_stack,
+						    start);
 				ndev->stats.rx_packets++;
 				ndev->stats.rx_bytes += len;
 			}
 		}
 
 refill:
+		start = rvb_eth_profile_start();
 		rvb_eth_refill_rx(priv, slot);
+		rvb_eth_profile_end(&priv->profile.rx_refill, start);
 		priv->rx_cons++;
 		priv->rx_tail++;
 		work++;
 	}
 	if (work) {
+		u32 start = rvb_eth_profile_start();
+
 		dma_wmb();
 		writel(priv->rx_tail, priv->base + RVB_ETH_RX_TAIL_REG_OFFSET);
+		rvb_eth_profile_end(&priv->profile.rx_tail, start);
 	}
+	rvb_eth_profile_end(&priv->profile.rx_poll, poll_start);
 	return work;
 }
 
@@ -254,25 +385,39 @@ static int rvb_eth_poll(struct napi_struct *napi, int budget)
 	struct rvb_eth *priv = container_of(napi, struct rvb_eth, napi);
 	struct sk_buff *completed;
 	unsigned long flags;
+	u32 poll_start = rvb_eth_profile_start();
+	u32 start;
 	int work;
 
+	start = rvb_eth_profile_start();
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	completed = rvb_eth_tx_clean(priv);
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
+	rvb_eth_profile_end(&priv->profile.tx_clean, start);
+	start = rvb_eth_profile_start();
 	rvb_eth_consume_tx(completed, budget);
+	rvb_eth_profile_end(&priv->profile.tx_consume, start);
 	work = rvb_eth_rx_poll(priv, budget);
-	if (work < budget && napi_complete_done(napi, work))
-		rvb_eth_enable_irqs(priv);
+	if (work < budget) {
+		start = rvb_eth_profile_start();
+		if (napi_complete_done(napi, work))
+			rvb_eth_enable_irqs(priv);
+		rvb_eth_profile_end(&priv->profile.napi_complete, start);
+	}
+	rvb_eth_profile_end(&priv->profile.napi_poll, poll_start);
 	return work;
 }
 
 static irqreturn_t rvb_eth_irq(int irq, void *data)
 {
 	struct rvb_eth *priv = data;
+	u32 start = rvb_eth_profile_start();
 	u32 status = readl(priv->base + RVB_ETH_IRQ_STATUS_REG_OFFSET);
 
-	if (!status)
+	if (!status) {
+		rvb_eth_profile_end(&priv->profile.irq, start);
 		return IRQ_NONE;
+	}
 	rvb_eth_disable_irqs(priv);
 	writel(status, priv->base + RVB_ETH_IRQ_STATUS_REG_OFFSET);
 	if (status & RVB_ETH_IRQ_STATUS_REG_ERROR_MASK)
@@ -285,6 +430,7 @@ static irqreturn_t rvb_eth_irq(int irq, void *data)
 		napi_schedule_irqoff(&priv->napi);
 	else
 		rvb_eth_enable_irqs(priv);
+	rvb_eth_profile_end(&priv->profile.irq, start);
 	return IRQ_HANDLED;
 }
 
@@ -294,20 +440,24 @@ static netdev_tx_t rvb_eth_start_xmit(struct sk_buff *skb,
 	struct rvb_eth *priv = netdev_priv(ndev);
 	struct rvb_eth_desc *desc;
 	unsigned long flags;
+	u32 start = rvb_eth_profile_start();
 	u32 slot;
 
 	if (skb_put_padto(skb, ETH_ZLEN)) {
 		ndev->stats.tx_dropped++;
+		rvb_eth_profile_end(&priv->profile.tx_xmit, start);
 		return NETDEV_TX_OK;
 	}
 	if (skb_is_nonlinear(skb) && skb_linearize(skb)) {
 		ndev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
+		rvb_eth_profile_end(&priv->profile.tx_xmit, start);
 		return NETDEV_TX_OK;
 	}
 	if (skb->len > RVB_ETH_MAX_FRAME) {
 		ndev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
+		rvb_eth_profile_end(&priv->profile.tx_xmit, start);
 		return NETDEV_TX_OK;
 	}
 
@@ -315,6 +465,7 @@ static netdev_tx_t rvb_eth_start_xmit(struct sk_buff *skb,
 	if (priv->tx_prod - priv->tx_cons == RVB_ETH_RING_SIZE) {
 		netif_stop_queue(ndev);
 		spin_unlock_irqrestore(&priv->tx_lock, flags);
+		rvb_eth_profile_end(&priv->profile.tx_xmit, start);
 		return NETDEV_TX_BUSY;
 	}
 	slot = priv->tx_prod & (RVB_ETH_RING_SIZE - 1);
@@ -338,6 +489,7 @@ static netdev_tx_t rvb_eth_start_xmit(struct sk_buff *skb,
 	if (priv->tx_prod - priv->tx_cons == RVB_ETH_RING_SIZE)
 		netif_stop_queue(ndev);
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
+	rvb_eth_profile_end(&priv->profile.tx_xmit, start);
 	return NETDEV_TX_OK;
 }
 
@@ -556,6 +708,11 @@ static int rvb_eth_probe(struct platform_device *pdev)
 	spin_lock_init(&priv->tx_lock);
 	netif_napi_add(ndev, &priv->napi, rvb_eth_poll);
 	ndev->netdev_ops = &rvb_eth_netdev_ops;
+	if (readl(priv->base + RVB_ETH_CAP_REG_OFFSET) &
+	    RVB_ETH_CAP_REG_TCP_CHKSUM_MASK) {
+		ndev->hw_features |= NETIF_F_RXCSUM;
+		ndev->features |= NETIF_F_RXCSUM;
+	}
 	ndev->min_mtu = ETH_MIN_MTU;
 	ndev->max_mtu = ETH_DATA_LEN;
 	if (device_get_ethdev_address(&pdev->dev, ndev))
@@ -569,10 +726,15 @@ static int rvb_eth_probe(struct platform_device *pdev)
 	ret = register_netdev(ndev);
 	if (ret)
 		goto err_napi;
+	ret = device_create_file(&pdev->dev, &dev_attr_hotpath_profile);
+	if (ret)
+		goto err_unregister;
 	dev_info(&pdev->dev, "RVBucket Ethernet registered as %s\n",
 		 ndev->name);
 	return 0;
 
+err_unregister:
+	unregister_netdev(ndev);
 err_napi:
 	netif_napi_del(&priv->napi);
 	return ret;
@@ -583,6 +745,7 @@ static void rvb_eth_remove(struct platform_device *pdev)
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct rvb_eth *priv = netdev_priv(ndev);
 
+	device_remove_file(&pdev->dev, &dev_attr_hotpath_profile);
 	unregister_netdev(ndev);
 	netif_napi_del(&priv->napi);
 }
