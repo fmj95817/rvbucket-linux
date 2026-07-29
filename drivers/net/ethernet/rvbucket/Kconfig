@@ -11,6 +11,7 @@ config RVBUCKET_ETH
 	tristate "RVBucket descriptor DMA Ethernet controller"
 	depends on OF
 	select CRC32
+	select PAGE_POOL
 	help
 	  Driver for the RVBucket frame-level Ethernet controller.
 

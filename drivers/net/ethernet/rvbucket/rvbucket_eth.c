@@ -9,6 +9,7 @@
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <net/page_pool/helpers.h>
 #include "soc/rvbucket/regs/eth.h"
 
 #define RVB_ETH_DESC_CTRL_IRQ		BIT(31)
@@ -16,9 +17,16 @@
 #define RVB_ETH_DESC_STATUS_DONE	BIT(16)
 #define RVB_ETH_DESC_STATUS_ERROR	BIT(17)
 
+#define RVB_ETH_IRQ_NAPI_MASK		(RVB_ETH_IRQ_STATUS_REG_TX_MASK | \
+					 RVB_ETH_IRQ_STATUS_REG_RX_MASK | \
+					 RVB_ETH_IRQ_STATUS_REG_RX_DROP_MASK | \
+					 RVB_ETH_IRQ_STATUS_REG_ERROR_MASK)
+
 #define RVB_ETH_RING_SIZE		64
 #define RVB_ETH_DESC_STRIDE		64
 #define RVB_ETH_MAX_FRAME		1536
+#define RVB_ETH_RX_BUF_SIZE		2048
+#define RVB_ETH_RX_HEADROOM		NET_SKB_PAD
 
 struct rvb_eth_desc {
 	u32 addr;
@@ -51,9 +59,8 @@ struct rvb_eth {
 	struct rvb_eth_desc *rx_desc;
 	dma_addr_t rx_desc_dma;
 	bool rx_desc_mapped;
-	struct sk_buff *rx_skb[RVB_ETH_RING_SIZE];
-	dma_addr_t rx_buffer_dma[RVB_ETH_RING_SIZE];
-	bool rx_buffer_mapped[RVB_ETH_RING_SIZE];
+	struct page_pool *rx_page_pool;
+	struct page *rx_page[RVB_ETH_RING_SIZE];
 	u32 rx_cons;
 	u32 rx_tail;
 };
@@ -87,9 +94,10 @@ static void rvb_eth_disable_irqs(struct rvb_eth *priv)
 	writel(0, priv->base + RVB_ETH_IRQ_ENABLE_REG_OFFSET);
 }
 
-static void rvb_eth_tx_clean(struct rvb_eth *priv)
+static struct sk_buff *rvb_eth_tx_clean(struct rvb_eth *priv)
 {
 	struct net_device *ndev = priv->ndev;
+	struct sk_buff *completed = NULL;
 	u32 head = readl(priv->base + RVB_ETH_TX_HEAD_REG_OFFSET);
 
 	dma_rmb();
@@ -113,18 +121,32 @@ static void rvb_eth_tx_clean(struct rvb_eth *priv)
 			ndev->stats.tx_packets++;
 			ndev->stats.tx_bytes += skb->len;
 		}
-		dev_consume_skb_any(skb);
 		priv->tx_skb[slot] = NULL;
+		skb->next = completed;
+		completed = skb;
 		priv->tx_cons++;
 	}
 	if (netif_queue_stopped(ndev) &&
 	    priv->tx_prod - priv->tx_cons < RVB_ETH_RING_SIZE)
 		netif_wake_queue(ndev);
+	return completed;
+}
+
+static void rvb_eth_consume_tx(struct sk_buff *skb, int budget)
+{
+	while (skb) {
+		struct sk_buff *next = skb->next;
+
+		skb->next = NULL;
+		napi_consume_skb(skb, budget);
+		skb = next;
+	}
 }
 
 static void rvb_eth_refill_rx(struct rvb_eth *priv, u32 slot)
 {
-	dma_addr_t dma = priv->rx_buffer_dma[slot];
+	dma_addr_t dma = page_pool_get_dma_addr(priv->rx_page[slot]) +
+		RVB_ETH_RX_HEADROOM;
 
 	WRITE_ONCE(priv->rx_desc[slot].addr, lower_32_bits(dma));
 	WRITE_ONCE(priv->rx_desc[slot].ctrl,
@@ -136,32 +158,23 @@ static void rvb_eth_refill_rx(struct rvb_eth *priv, u32 slot)
 			sizeof(*priv->rx_desc), DMA_BIDIRECTIONAL);
 }
 
-static int rvb_eth_alloc_rx_skb(struct rvb_eth *priv, gfp_t gfp,
-				struct sk_buff **skb_out,
-				dma_addr_t *dma_out)
+static struct page *rvb_eth_alloc_rx_page(struct rvb_eth *priv, gfp_t gfp)
 {
-	struct sk_buff *skb;
+	struct page *page;
 	dma_addr_t dma;
 
-	skb = __netdev_alloc_skb(priv->ndev, RVB_ETH_MAX_FRAME, gfp);
-	if (!skb)
-		return -ENOMEM;
-	dma = dma_map_single(priv->dev, skb->data, RVB_ETH_MAX_FRAME,
-			     DMA_FROM_DEVICE);
-	if (dma_mapping_error(priv->dev, dma))
-		goto err_free;
+	page = page_pool_alloc_pages(priv->rx_page_pool, gfp);
+	if (!page)
+		return NULL;
+	dma = page_pool_get_dma_addr(page) + RVB_ETH_RX_HEADROOM;
 	if (upper_32_bits(dma) || !IS_ALIGNED(dma, 4))
-		goto err_unmap;
+		goto err_recycle;
 
-	*skb_out = skb;
-	*dma_out = dma;
-	return 0;
+	return page;
 
-err_unmap:
-	dma_unmap_single(priv->dev, dma, RVB_ETH_MAX_FRAME, DMA_FROM_DEVICE);
-err_free:
-	dev_kfree_skb_any(skb);
-	return -ENOMEM;
+err_recycle:
+	page_pool_put_full_page(priv->rx_page_pool, page, false);
+	return NULL;
 }
 
 static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
@@ -171,12 +184,18 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 	int work = 0;
 
 	dma_rmb();
-	while (priv->rx_cons != head && work < budget) {
+	while (work < budget) {
 		u32 slot = priv->rx_cons & (RVB_ETH_RING_SIZE - 1);
 		struct rvb_eth_desc *desc = &priv->rx_desc[slot];
 		u32 status;
 		u32 len;
 
+		if (priv->rx_cons == head) {
+			head = readl(priv->base + RVB_ETH_RX_HEAD_REG_OFFSET);
+			dma_rmb();
+			if (priv->rx_cons == head)
+				break;
+		}
 		dma_sync_single_range_for_cpu(priv->dev, priv->rx_desc_dma,
 				slot * sizeof(*priv->rx_desc),
 				sizeof(*priv->rx_desc), DMA_BIDIRECTIONAL);
@@ -186,39 +205,30 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 		if (!(status & RVB_ETH_DESC_STATUS_DONE) ||
 		    (status & RVB_ETH_DESC_STATUS_ERROR) ||
 		    len > RVB_ETH_MAX_FRAME) {
-			dma_sync_single_for_cpu(priv->dev,
-						priv->rx_buffer_dma[slot],
-						RVB_ETH_MAX_FRAME,
-						DMA_FROM_DEVICE);
-			dma_sync_single_for_device(priv->dev,
-						   priv->rx_buffer_dma[slot],
-						   RVB_ETH_MAX_FRAME,
-						   DMA_FROM_DEVICE);
 			ndev->stats.rx_errors++;
 		} else {
-			struct sk_buff *new_skb;
-			struct sk_buff *skb = priv->rx_skb[slot];
-			dma_addr_t new_dma;
+			struct page *new_page;
+			struct page *page = priv->rx_page[slot];
+			struct sk_buff *skb;
 
-			if (rvb_eth_alloc_rx_skb(priv, GFP_ATOMIC, &new_skb,
-						 &new_dma)) {
-				dma_sync_single_for_cpu(priv->dev,
-							priv->rx_buffer_dma[slot],
-							RVB_ETH_MAX_FRAME,
-							DMA_FROM_DEVICE);
-				dma_sync_single_for_device(priv->dev,
-							   priv->rx_buffer_dma[slot],
-							   RVB_ETH_MAX_FRAME,
-							   DMA_FROM_DEVICE);
+			new_page = rvb_eth_alloc_rx_page(priv, GFP_ATOMIC);
+			if (!new_page) {
 				ndev->stats.rx_dropped++;
 			} else {
-				dma_unmap_single(priv->dev,
-						 priv->rx_buffer_dma[slot],
-						 RVB_ETH_MAX_FRAME,
-						 DMA_FROM_DEVICE);
-				priv->rx_skb[slot] = new_skb;
-				priv->rx_buffer_dma[slot] = new_dma;
+				priv->rx_page[slot] = new_page;
+				page_pool_dma_sync_for_cpu(priv->rx_page_pool,
+							   page, 0, len);
+				skb = napi_build_skb(page_address(page),
+						     RVB_ETH_RX_BUF_SIZE);
+				if (!skb) {
+					page_pool_recycle_direct(
+						priv->rx_page_pool, page);
+					ndev->stats.rx_dropped++;
+					goto refill;
+				}
+				skb_reserve(skb, RVB_ETH_RX_HEADROOM);
 				skb_put(skb, len);
+				skb_mark_for_recycle(skb);
 				skb->protocol = eth_type_trans(skb, ndev);
 				napi_gro_receive(&priv->napi, skb);
 				ndev->stats.rx_packets++;
@@ -226,12 +236,15 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 			}
 		}
 
+refill:
 		rvb_eth_refill_rx(priv, slot);
-		dma_wmb();
 		priv->rx_cons++;
 		priv->rx_tail++;
-		writel(priv->rx_tail, priv->base + RVB_ETH_RX_TAIL_REG_OFFSET);
 		work++;
+	}
+	if (work) {
+		dma_wmb();
+		writel(priv->rx_tail, priv->base + RVB_ETH_RX_TAIL_REG_OFFSET);
 	}
 	return work;
 }
@@ -239,14 +252,15 @@ static int rvb_eth_rx_poll(struct rvb_eth *priv, int budget)
 static int rvb_eth_poll(struct napi_struct *napi, int budget)
 {
 	struct rvb_eth *priv = container_of(napi, struct rvb_eth, napi);
+	struct sk_buff *completed;
 	unsigned long flags;
 	int work;
 
 	spin_lock_irqsave(&priv->tx_lock, flags);
-	rvb_eth_tx_clean(priv);
+	completed = rvb_eth_tx_clean(priv);
 	spin_unlock_irqrestore(&priv->tx_lock, flags);
+	rvb_eth_consume_tx(completed, budget);
 	work = rvb_eth_rx_poll(priv, budget);
-	rvb_eth_update_link(priv);
 	if (work < budget && napi_complete_done(napi, work))
 		rvb_eth_enable_irqs(priv);
 	return work;
@@ -265,8 +279,12 @@ static irqreturn_t rvb_eth_irq(int irq, void *data)
 		priv->ndev->stats.rx_errors++;
 	if (status & RVB_ETH_IRQ_STATUS_REG_RX_DROP_MASK)
 		priv->ndev->stats.rx_dropped++;
-	if (status & RVB_ETH_IRQ_STATUS_REG_MASK)
+	if (status & RVB_ETH_IRQ_STATUS_REG_LINK_MASK)
+		rvb_eth_update_link(priv);
+	if (status & RVB_ETH_IRQ_NAPI_MASK)
 		napi_schedule_irqoff(&priv->napi);
+	else
+		rvb_eth_enable_irqs(priv);
 	return IRQ_HANDLED;
 }
 
@@ -341,14 +359,10 @@ static void rvb_eth_free_buffers(struct rvb_eth *priv)
 			kfree(priv->tx_buffer[i]);
 			priv->tx_buffer[i] = NULL;
 		}
-		if (priv->rx_buffer_mapped[i]) {
-			dma_unmap_single(priv->dev, priv->rx_buffer_dma[i],
-					 RVB_ETH_MAX_FRAME, DMA_FROM_DEVICE);
-			priv->rx_buffer_mapped[i] = false;
-		}
-		if (priv->rx_skb[i]) {
-			dev_kfree_skb_any(priv->rx_skb[i]);
-			priv->rx_skb[i] = NULL;
+		if (priv->rx_page[i]) {
+			page_pool_put_full_page(priv->rx_page_pool,
+						priv->rx_page[i], false);
+			priv->rx_page[i] = NULL;
 		}
 	}
 	if (priv->tx_desc_mapped) {
@@ -365,12 +379,38 @@ static void rvb_eth_free_buffers(struct rvb_eth *priv)
 	}
 	kfree(priv->rx_desc);
 	priv->rx_desc = NULL;
+	if (priv->rx_page_pool) {
+		page_pool_destroy(priv->rx_page_pool);
+		priv->rx_page_pool = NULL;
+	}
 }
 
 static int rvb_eth_alloc_buffers(struct rvb_eth *priv)
 {
+	struct page_pool_params pp_params = {
+		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+		.order = 0,
+		.pool_size = RVB_ETH_RING_SIZE,
+		.nid = dev_to_node(priv->dev),
+		.dev = priv->dev,
+		.napi = &priv->napi,
+		.dma_dir = DMA_FROM_DEVICE,
+		.max_len = RVB_ETH_MAX_FRAME,
+		.offset = RVB_ETH_RX_HEADROOM,
+		.netdev = priv->ndev,
+		.queue_idx = 0,
+	};
 	size_t ring_bytes = sizeof(*priv->tx_desc) * RVB_ETH_RING_SIZE;
+	int ret;
 
+	BUILD_BUG_ON(RVB_ETH_RX_HEADROOM + RVB_ETH_MAX_FRAME >
+		     SKB_WITH_OVERHEAD(RVB_ETH_RX_BUF_SIZE));
+	priv->rx_page_pool = page_pool_create(&pp_params);
+	if (IS_ERR(priv->rx_page_pool)) {
+		ret = PTR_ERR(priv->rx_page_pool);
+		priv->rx_page_pool = NULL;
+		return ret;
+	}
 	priv->tx_desc = kzalloc(ring_bytes, GFP_KERNEL);
 	priv->rx_desc = kzalloc(ring_bytes, GFP_KERNEL);
 	if (!priv->tx_desc || !priv->rx_desc)
@@ -404,11 +444,9 @@ static int rvb_eth_alloc_buffers(struct rvb_eth *priv)
 		if (dma_mapping_error(priv->dev, priv->tx_buffer_dma[i]))
 			goto err;
 		priv->tx_buffer_mapped[i] = true;
-		if (rvb_eth_alloc_rx_skb(priv, GFP_KERNEL,
-					 &priv->rx_skb[i],
-					 &priv->rx_buffer_dma[i]))
+		priv->rx_page[i] = rvb_eth_alloc_rx_page(priv, GFP_KERNEL);
+		if (!priv->rx_page[i])
 			goto err;
-		priv->rx_buffer_mapped[i] = true;
 		if (upper_32_bits(priv->tx_buffer_dma[i]) ||
 		    !IS_ALIGNED(priv->tx_buffer_dma[i], 4))
 			goto err;
@@ -452,8 +490,8 @@ static int rvb_eth_open(struct net_device *ndev)
 	writel(RVB_ETH_IRQ_STATUS_REG_MASK, priv->base + RVB_ETH_IRQ_STATUS_REG_OFFSET);
 	napi_enable(&priv->napi);
 	rvb_eth_enable_irqs(priv);
-	netif_carrier_off(ndev);
 	writel(RVB_ETH_CTRL_REG_ENABLE_MASK, priv->base + RVB_ETH_CTRL_REG_OFFSET);
+	rvb_eth_update_link(priv);
 	netif_start_queue(ndev);
 	return 0;
 }
