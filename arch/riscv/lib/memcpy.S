@@ -8,6 +8,12 @@
 
 /* void *memcpy(void *, const void *, size_t) */
 SYM_FUNC_START(__memcpy)
+#ifdef CONFIG_RISCV_ISA_XRVBCPY
+	li a3, 128
+	bltu a2, a3, .Lgeneric_memcpy
+	tail __rvb_memcpy
+.Lgeneric_memcpy:
+#endif
 	move t6, a0  /* Preserve return value */
 
 	/* Defer to byte-oriented copy for small sizes */

@@ -42,4 +42,16 @@ config RISCV_ISA_XTHEADVECTOR
 	  If you don't know what to do here, say Y.
 endmenu
 
+menu "RVBucket"
+config RISCV_ISA_XRVBCPY
+	bool "RVBucket fixed-size copy instruction support"
+	depends on 32BIT
+	depends on NONPORTABLE
+	help
+	  Use the RVBucket cpy64 custom instruction to accelerate large
+	  user copies and kernel memcpy operations. The instruction copies
+	  64 bytes from an arbitrarily aligned source to a 64-byte-aligned
+	  destination.
+endmenu
+
 endmenu

@@ -13,7 +13,7 @@
 		bootargs = "root=/dev/ram rw console=ttyRVB0 earlycon=sbi loglevel=8";
 		stdout-path = "serial0:115200n8";
 		linux,initrd-start = <0x45000000>;
-		linux,initrd-end = <0x45dd9400>;
+		linux,initrd-end = <0x45e5d800>;
 		rng-seed = [00 01 02 03 04 05 06 07
 			08 09 0a 0b 0c 0d 0e 0f
 			10 11 12 13 14 15 16 17

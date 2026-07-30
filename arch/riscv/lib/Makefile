@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 lib-y			+= delay.o
 lib-y			+= memcpy.o
+lib-$(CONFIG_RISCV_ISA_XRVBCPY)	+= rvbucket_copy.o
 lib-y			+= memset.o
 lib-y			+= memmove.o
 ifeq ($(CONFIG_KASAN_GENERIC)$(CONFIG_KASAN_SW_TAGS),)

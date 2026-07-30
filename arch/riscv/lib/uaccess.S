@@ -20,6 +20,12 @@ SYM_FUNC_START(__asm_copy_to_user)
 	tail enter_vector_usercopy
 #endif
 SYM_FUNC_START(fallback_scalar_usercopy)
+#ifdef CONFIG_RISCV_ISA_XRVBCPY
+	li	a3, 128
+	bltu	a2, a3, .Lgeneric_scalar_usercopy
+	tail	__rvb_copy_user
+.Lgeneric_scalar_usercopy:
+#endif
 
 	/* Enable access to user memory */
 	li t6, SR_SUM
